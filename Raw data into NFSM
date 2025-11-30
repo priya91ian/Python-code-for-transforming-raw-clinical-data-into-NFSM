@@ -1,0 +1,213 @@
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# ---------- CONFIG ----------
+csv_path = None  # e.g. "/path/to/your/data.csv". If None uses sample.
+out_dir = "nfsm_output"
+os.makedirs(out_dir, exist_ok=True)
+
+# Example sample dataset (used if csv_path is None)
+sample = pd.DataFrame({
+    "PatientID": ["P1","P2","P3","P4","P5"],
+    "Glucose": [85, 110, 130, 150, 180],
+    "BMI": [22.0, 27.5, 31.0, 35.0, 28.0],
+    "Insulin": [10, 50, 120, 200, 15],
+    "DiastolicBP": [72, 80, 88, 95, 85],
+    "Age": [25, 40, 55, 65, 33],
+    "SkinThickness": [12, 18, 30, 35, 20]
+})
+
+# Per-parameter configuration:
+# Provide clinically meaningful numbers for each parameter.
+# Keys required: xmin, xmax, normal_low, normal_high, border_low, peak, border_high, T_min, T_mid, T_max
+param_config = {
+    "Glucose":       {"xmin":70, "xmax":200, "normal_low":90, "normal_high":130,
+                      "border_low":100, "peak":130, "border_high":160, "T_min":0.4, "T_mid":0.6, "T_max":1.0},
+    "BMI":           {"xmin":10, "xmax":50,  "normal_low":18.5, "normal_high":24.9,
+                      "border_low":24.0, "peak":29.9, "border_high":35.0, "T_min":0.3, "T_mid":0.6, "T_max":1.0},
+    "Insulin":       {"xmin":0,  "xmax":300, "normal_low":16, "normal_high":166,
+                      "border_low":100, "peak":166, "border_high":220, "T_min":0.4, "T_mid":0.6, "T_max":1.0},
+    "DiastolicBP":   {"xmin":40, "xmax":140, "normal_low":60, "normal_high":80,
+                      "border_low":75, "peak":90, "border_high":100, "T_min":0.4, "T_mid":0.7, "T_max":1.0},
+    "Age":           {"xmin":0,  "xmax":100, "normal_low":18, "normal_high":50,
+                      "border_low":40, "peak":55, "border_high":70, "T_min":0.2, "T_mid":0.5, "T_max":0.9},
+    "SkinThickness": {"xmin":0,  "xmax":60,  "normal_low":10, "normal_high":30,
+                      "border_low":20, "peak":30, "border_high":40, "T_min":0.3, "T_mid":0.6, "T_max":1.0},
+}
+
+# falsity_mode:
+#   'strict' : F = 1 - T - I (then clip/renormalize if negative)
+#   'independent' : F is computed independently (optional custom implementation)
+falsity_mode = 'strict'
+
+# ---------- FUNCTIONS ----------
+def mu_value(x, xmin, xmax):
+    """Min-max normalization into [0,1]."""
+    if xmax == xmin:
+        return 0.0
+    return (x - xmin) / (xmax - xmin)
+
+def T_value(x, cfg):
+    """Piecewise linear truth function controlled by T_min, T_mid, T_max."""
+    nl = cfg["normal_low"]; nh = cfg["normal_high"]
+    xmin = cfg["xmin"]; xmax = cfg["xmax"]
+    T_min = cfg["T_min"]; T_mid = cfg["T_mid"]; T_max = cfg["T_max"]
+    if x < nl:
+        return float(T_min)
+    elif nl <= x < nh:
+        # ramp from T_min to T_mid
+        denom = (nh - nl) if (nh - nl) != 0 else 1.0
+        return float((x - nl) / denom * (T_mid - T_min) + T_min)
+    elif nh <= x <= xmax:
+        denom = (xmax - nh) if (xmax - nh) != 0 else 1.0
+        return float((x - nh) / denom * (T_max - T_mid) + T_mid)
+    else:
+        return float(T_max)
+
+def I_value(x, cfg):
+    """Triangular indeterminacy centered on cfg['peak'] between border_low and border_high."""
+    bl = cfg["border_low"]; peak = cfg["peak"]; bh = cfg["border_high"]
+    if x < bl or x > bh:
+        return 0.0
+    if bl <= x < peak:
+        denom = (peak - bl) if (peak - bl) != 0 else 1.0
+        return float((x - bl) / denom)
+    if peak <= x <= bh:
+        denom = (bh - peak) if (bh - peak) != 0 else 1.0
+        return float((bh - x) / denom)
+    return 0.0
+
+def F_value(T, I, x=None, cfg=None, mode='strict'):
+    """Compute falsity. In 'strict' mode returns 1-T-I (clipped)."""
+    if mode == 'strict':
+        f = 1.0 - T - I
+        # Clip to [-1,1] for numerical safety; we'll handle negatives later.
+        return float(max(min(f, 1.0), -1.0))
+    else:
+        # Example independent decreasing function (customize as needed)
+        if x is None or cfg is None:
+            return 0.0
+        low = cfg.get("xmin", 0)
+        mid = cfg.get("normal_low", (cfg.get("xmin", 0) + cfg.get("xmax", 1))/2.0)
+        if x <= low:
+            return 1.0
+        if low < x < mid:
+            return float((mid - x) / (mid - low))
+        return 0.0
+
+def renormalize_if_negative(T, I, F):
+    """If F < 0 (due to T+I>1), clip F to 0 and scale T and I proportionally to sum to 1."""
+    if F >= 0:
+        return T, I, F
+    F = 0.0
+    s = T + I
+    if s > 0:
+        T = T / s
+        I = I / s
+    return T, I, F
+
+# ---------- LOAD DATA ----------
+if csv_path and os.path.exists(csv_path):
+    df = pd.read_csv(csv_path)
+else:
+    df = sample.copy()
+
+# Ensure PatientID exists
+if 'PatientID' not in df.columns:
+    df.insert(0, 'PatientID', [f"P{i+1}" for i in range(len(df))])
+
+# Output table with PatientID and computed fields
+results = df[['PatientID']].copy()
+
+# ---------- TRANSFORM ----------
+for param, cfg in param_config.items():
+    if param not in df.columns:
+        print(f"[Warning] parameter '{param}' not found in dataset; skipping.")
+        continue
+
+    mu_list = []
+    T_list = []
+    I_list = []
+    F_list = []
+
+    for raw in df[param].astype(float):
+        mu = mu_value(raw, cfg['xmin'], cfg['xmax'])
+        T = T_value(raw, cfg)
+        I = I_value(raw, cfg)
+        F = F_value(T, I, x=raw, cfg=cfg, mode=falsity_mode)
+
+        if falsity_mode == 'strict' and F < 0:
+            T, I, F = renormalize_if_negative(T, I, F)
+
+        # Clip final values to [0,1]
+        T = float(np.clip(T, 0.0, 1.0))
+        I = float(np.clip(I, 0.0, 1.0))
+        F = float(np.clip(F, 0.0, 1.0))
+
+        mu_list.append(round(mu, 6))
+        T_list.append(round(T, 6))
+        I_list.append(round(I, 6))
+        F_list.append(round(F, 6))
+
+    results[f"{param}_mu"] = mu_list
+    results[f"{param}_T"] = T_list
+    results[f"{param}_I"] = I_list
+    results[f"{param}_F"] = F_list
+
+# Save results CSV
+out_csv = os.path.join(out_dir, "results_nfsm.csv")
+results.to_csv(out_csv, index=False)
+print("Saved NFSM results to:", out_csv)
+
+# ---------- PLOTTING (per parameter) ----------
+do_plots = True
+if do_plots:
+    for param, cfg in param_config.items():
+        if param not in df.columns:
+            continue
+        xvals = np.linspace(cfg['xmin'], cfg['xmax'], 500)
+        Tvals = [T_value(xv, cfg) for xv in xvals]
+        Ivals = [I_value(xv, cfg) for xv in xvals]
+        Fvals = [F_value(T_value(xv, cfg), I_value(xv, cfg), xv, cfg, mode=falsity_mode) for xv in xvals]
+
+        # If strict and negatives present, renormalize or clip for visualisation
+        if falsity_mode == 'strict':
+            Fvals = [fv if fv >= 0 else 0.0 for fv in Fvals]
+
+        plt.figure(figsize=(8, 5))
+        plt.plot(xvals, Tvals, label='Truth T(x)', color='tab:blue')
+        plt.plot(xvals, Ivals, label='Indeterminacy I(x)', color='tab:orange')
+        plt.plot(xvals, Fvals, label='Falsity F(x)', color='tab:green')
+
+        # plot patient points
+        for pid, raw in zip(df['PatientID'], df[param]):
+            Tpv = T_value(float(raw), cfg)
+            Ipv = I_value(float(raw), cfg)
+            Fpv = F_value(Tpv, Ipv, float(raw), cfg, mode=falsity_mode)
+            if falsity_mode == 'strict' and Fpv < 0:
+                Tpv, Ipv, Fpv = renormalize_if_negative(Tpv, Ipv, Fpv)
+            # final clip
+            Tpv = float(np.clip(Tpv, 0.0, 1.0))
+            Ipv = float(np.clip(Ipv, 0.0, 1.0))
+            Fpv = float(np.clip(Fpv, 0.0, 1.0))
+
+            plt.scatter([raw], [Tpv], color='tab:blue')
+            plt.scatter([raw], [Ipv], color='tab:orange')
+            plt.scatter([raw], [Fpv], color='tab:green')
+            plt.text(raw, Tpv + 0.02, pid, fontsize=9, color='tab:blue')
+
+        plt.title(f"NFSM membership for {param}")
+        plt.xlabel(param)
+        plt.ylabel("Membership degree")
+        plt.ylim(-0.05, 1.05)
+        plt.grid(True)
+        plt.legend()
+        plt.tight_layout()
+        img_path = os.path.join(out_dir, f"{param}_nfsm.png")
+        plt.savefig(img_path)
+        plt.close()
+        print("Saved plot:", img_path)
+
+print("Done.")
